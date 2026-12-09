@@ -9347,9 +9347,17 @@ async function passwordKeyFor(input2, member) {
   if (isPasswordKey(input2)) {
     return passwordKeyMember(input2) === member ? input2 : void 0;
   }
-  return derivePasswordKey(input2, member);
+  if (!input2) {
+    return void 0;
+  }
+  try {
+    return await derivePasswordKey(input2, member);
+  } catch {
+    throw new AtriumError("forbidden", PASSWORD_NEEDS_PAGE);
+  }
 }
 __name(passwordKeyFor, "passwordKeyFor");
+var PASSWORD_NEEDS_PAGE = "This browser did not prepare your password. Turn on JavaScript, or use an up-to-date browser, and try again.";
 async function sha256(salt, key) {
   const keyBytes = text.encode(key);
   const joined = new Uint8Array(salt.length + keyBytes.length);
@@ -9522,7 +9530,7 @@ function createAccounts(deps) {
     checkLock(username);
     const stored = id && await store.getPasswordHash(id);
     decoy ??= hashPasswordKey(secret());
-    const matches = await verifyPassword(proof.password, id ?? username, stored || await decoy).catch(() => false);
+    const matches = await verifyPassword(proof.password, id ?? username, stored || await decoy);
     if (!id || !stored || !matches) {
       recordFailure(username);
       throw stored && isOlderPasswordHash(stored) && isPasswordKey(proof.password) ? older() : wrong();
@@ -34179,6 +34187,40 @@ function date4(params) {
 }
 __name(date4, "date");
 
+// ../server/dist/problems.js
+var STATUS = {
+  invalid: 400,
+  unauthorized: 401,
+  forbidden: 403,
+  not_found: 404,
+  not_available: 404,
+  too_large: 413,
+  rate_limited: 429,
+  internal: 500,
+  not_set_up: 503
+};
+async function readForm(c) {
+  try {
+    return await c.req.parseBody();
+  } catch {
+    throw new AtriumError("invalid", "That form could not be read. Please try again.");
+  }
+}
+__name(readForm, "readForm");
+function problem(c, code, detail) {
+  const status = STATUS[code];
+  return c.json({ type: `urn:atrium:error:${code}`, title: code.replaceAll("_", " "), status, code, detail }, status, { "content-type": "application/problem+json" });
+}
+__name(problem, "problem");
+function problemFromError(c, error62) {
+  if (error62 instanceof AtriumError) {
+    return problem(c, error62.code, error62.message);
+  }
+  console.error(error62);
+  return problem(c, "internal", "Something went wrong on the server.");
+}
+__name(problemFromError, "problemFromError");
+
 // ../../node_modules/.pnpm/hono@4.13.23/node_modules/hono/dist/utils/cookie.js
 var validCookieNameRegEx = /^[\w!#$%&'*.^`|~+-]+$/;
 var relaxedCookieNameRegEx = /^[!#-:<>-[\]-~]+$/;
@@ -34393,7 +34435,7 @@ function page(c, content, status = 200) {
 }
 __name(page, "page");
 async function formFields(c) {
-  const raw2 = await c.req.parseBody();
+  const raw2 = await readForm(c);
   const fields = {};
   for (const [name, value] of Object.entries(raw2)) {
     if (typeof value === "string") {
@@ -34462,6 +34504,57 @@ var PAGE_SCRIPT = `(() => {
     const heading = home.querySelector('h2');
     (heading || home.firstChild).after(notice);
     notice.classList.add('in-section');
+  }
+  for (const form of document.querySelectorAll('form[data-import-parts]')) {
+    if (!window.fetch || !window.FormData || !window.Blob) continue;
+    const size = Number(form.dataset.importParts) || 50;
+    const limit = Number(form.dataset.importLimit) || Infinity;
+    const progress = form.querySelector('[data-import-progress]');
+    const say = (text) => { if (progress) { progress.hidden = false; progress.textContent = text; } };
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const chosen = form.elements.namedItem('file');
+      const upload = chosen && chosen.files && chosen.files[0];
+      let file;
+      try { file = JSON.parse(await upload.text()); } catch { file = undefined; }
+      // Anything the server should judge whole (not a memories file, too many, few enough) is sent as it is.
+      if (!file || typeof file !== 'object' || !Array.isArray(file.memories) ||
+          file.memories.length <= size || file.memories.length > limit) {
+        form.submit();
+        return;
+      }
+      const button = form.querySelector('button[type="submit"]');
+      if (button) button.disabled = true;
+      const token = form.elements.namedItem('form').value;
+      const total = file.memories.length;
+      const sum = { shared: 0, private: 0, refused: 0, alreadyThere: 0 };
+      for (let start = 0; start < total; start += size) {
+        say('Importing\u2026 ' + start.toLocaleString() + ' of ' + total.toLocaleString() + ' checked.');
+        const part = Object.assign({}, file, { memories: file.memories.slice(start, start + size) });
+        const body = new FormData();
+        body.append('form', token);
+        body.append('file', new Blob([JSON.stringify(part)], { type: 'application/json' }), 'part.json');
+        let answer;
+        try {
+          const response = await fetch(form.action, {
+            method: 'POST', body, credentials: 'same-origin', headers: { accept: 'application/json' },
+          });
+          answer = await response.json();
+        } catch {
+          answer = { message: 'The connection broke off.' };
+        }
+        if (answer.message || typeof answer.shared !== 'number') {
+          say((answer.message || 'Something went wrong on the server.') + ' ' +
+            start.toLocaleString() + ' of ' + total.toLocaleString() +
+            ' were imported first. Import the file again to add the rest: memories you already have are not added twice.');
+          if (button) button.disabled = false;
+          return;
+        }
+        for (const name of Object.keys(sum)) sum[name] += answer[name] || 0;
+      }
+      say('Imported. ' + total.toLocaleString() + ' of ' + total.toLocaleString() + ' checked.');
+      location.assign('/account?imported=' + [sum.shared, sum.private, sum.refused, sum.alreadyThere].join('.') + '#memories');
+    });
   }
 })();`;
 
@@ -34644,6 +34737,7 @@ ${input2.body}
     `style-src 'nonce-${nonce}'`,
     `script-src 'nonce-${nonce}'`,
     ...input2.formsStayHere ? ["form-action 'self'"] : [],
+    ...input2.sendsRequests ? ["connect-src 'self'"] : [],
     "frame-ancestors 'none'",
     "base-uri 'none'"
   ].join("; ");
@@ -35331,6 +35425,7 @@ var NOTICES = {
   unlocked: "Your private memories are open.",
   "started-again": "Done. You have a new lock. Make your recovery key below, then connect your assistants again."
 };
+var IMPORT_PART = LIMITS.statementsPerCall;
 var PROBLEMS = {
   invalid: "That did not work: check what you typed and try again.",
   not_found: "That is no longer there. It may have been changed already.",
@@ -35564,6 +35659,7 @@ function accountPage(input2) {
   </form>`;
   return renderPage({
     title: "Your Atrium",
+    sendsRequests: true,
     style: STYLE + OVERVIEW_STYLE + KEY_STYLE + READS_STYLE + QUESTIONS_STYLE + SAVES_STYLE + LOCK_STYLE,
     formsStayHere: true,
     passwordForms: true,
@@ -35598,7 +35694,7 @@ ${questionsSection(form, input2.memories)}
   <h3>Take them with you</h3>
   <p>Download your memories as a file, with where each one is placed. Another Atrium can import it, and so can any app that reads the <a href="https://sowmithreddy-th.github.io/atrium/reference/memories-file/">memories file format</a>.</p>
   <p><a href="/account/export" download>Download as a file</a> \xB7 <a href="/account/export?as=text" download>Download as text</a>, one per line, to paste into any assistant's memory</p>
-  <form method="post" action="/account/import" enctype="multipart/form-data" class="stack">
+  <form method="post" action="/account/import" enctype="multipart/form-data" class="stack" data-import-parts="${IMPORT_PART}" data-import-limit="${MEMORIES_FILE_LIMIT}">
     ${formToken(form)}
     <div>
       <label for="memories-file">Import a memories file</label>
@@ -35606,6 +35702,7 @@ ${questionsSection(form, input2.memories)}
     </div>
     <p class="hint">Each memory is checked again, as if you typed it. Private ones stay private, and ones you already have are not added twice. A long file can take a minute.</p>
     <div><button type="submit">Import</button></div>
+    <p class="hint" data-import-progress aria-live="polite" hidden></p>
   </form>
 </section>
 <section aria-labelledby="people">
@@ -35793,29 +35890,37 @@ function createAccountRoutes(options) {
     return c.body(JSON.stringify(memoriesFile(member, memories, at), null, 2));
   });
   app.post("/import", signedIn, async (c) => {
-    const raw2 = await c.req.parseBody();
+    const inParts = (c.req.header("accept") ?? "").includes("application/json");
+    const fail = /* @__PURE__ */ __name((problem3) => inParts ? c.json({ problem: problem3, message: PROBLEMS[problem3] }, problem3 === "internal" ? 500 : 400) : back(c, `error=${problem3}`, "memories"), "fail");
+    const raw2 = await readForm(c);
     if (!sessions.checkFormToken(c.var.session, typeof raw2.form === "string" ? raw2.form : "")) {
-      return back(c, "error=expired", "memories");
+      return fail("expired");
     }
     const upload = raw2.file;
     if (!(upload instanceof File) || upload.size === 0) {
-      return back(c, "error=import-unreadable", "memories");
+      return fail("import-unreadable");
     }
     let file2;
     try {
       file2 = JSON.parse(await upload.text());
     } catch {
-      return back(c, "error=import-unreadable", "memories");
+      return fail("import-unreadable");
     }
     const problem2 = importProblem(file2);
     if (problem2) {
-      return back(c, `error=${problem2}`, "memories");
+      return fail(problem2);
     }
     try {
       const result2 = await atrium.importMemories(c.var.member.id, file2, c.var.key);
-      return back(c, `imported=${result2.shared}.${result2.private}.${result2.refused}.${result2.alreadyThere}`, "memories");
+      const counts = {
+        shared: result2.shared,
+        private: result2.private,
+        refused: result2.refused,
+        alreadyThere: result2.alreadyThere
+      };
+      return inParts ? c.json(counts) : back(c, `imported=${counts.shared}.${counts.private}.${counts.refused}.${counts.alreadyThere}`, "memories");
     } catch (error62) {
-      return back(c, `error=${error62 instanceof AtriumError ? "import-unreadable" : problemFor(error62)}`, "memories");
+      return fail(error62 instanceof AtriumError ? "import-unreadable" : problemFor(error62));
     }
   });
   app.post("/memories/:id/placement", signedIn, act("memories", async (c, form) => {
@@ -47703,7 +47808,7 @@ function createOAuthRoutes({ atrium, clients, policy, publicUrl }) {
     return page2(c, consentFor(requestId, resolved.client.name, redirectUri));
   });
   app.post("/oauth/authorize", async (c) => {
-    const form = await c.req.parseBody();
+    const form = await readForm(c);
     const requestId = typeof form.request === "string" ? form.request : "";
     const pending = await atrium.connections.pending(requestId);
     if (!pending) {
@@ -47837,7 +47942,8 @@ function redirect(c, to, params) {
 __name(redirect, "redirect");
 async function formBody(c) {
   const type = c.req.header("content-type") ?? "";
-  const raw2 = type.includes("application/json") ? await c.req.json().catch(() => ({})) : await c.req.parseBody();
+  const parsed = type.includes("application/json") ? await c.req.json().catch(() => ({})) : await readForm(c);
+  const raw2 = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   return Object.fromEntries(Object.entries(raw2).map(([name, value]) => [
     name,
     typeof value === "string" ? value : void 0
@@ -47859,32 +47965,6 @@ function tokenError(c, error62, description) {
   return c.json({ error: error62, error_description: description }, 400);
 }
 __name(tokenError, "tokenError");
-
-// ../server/dist/problems.js
-var STATUS = {
-  invalid: 400,
-  unauthorized: 401,
-  forbidden: 403,
-  not_found: 404,
-  not_available: 404,
-  too_large: 413,
-  rate_limited: 429,
-  internal: 500,
-  not_set_up: 503
-};
-function problem(c, code, detail) {
-  const status = STATUS[code];
-  return c.json({ type: `urn:atrium:error:${code}`, title: code.replaceAll("_", " "), status, code, detail }, status, { "content-type": "application/problem+json" });
-}
-__name(problem, "problem");
-function problemFromError(c, error62) {
-  if (error62 instanceof AtriumError) {
-    return problem(c, error62.code, error62.message);
-  }
-  console.error(error62);
-  return problem(c, "internal", "Something went wrong on the server.");
-}
-__name(problemFromError, "problemFromError");
 
 // ../server/dist/views.js
 var memberView = /* @__PURE__ */ __name((member) => ({
